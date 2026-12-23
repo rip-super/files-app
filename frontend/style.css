@@ -527,6 +527,12 @@ body {
     background: rgba(0, 0, 0, 0.22);
 }
 
+.secondary-button:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+    transform: none;
+}
+
 .expiry-row {
     display: flex;
     gap: 8px;

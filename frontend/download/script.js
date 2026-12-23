@@ -505,6 +505,7 @@ async function* chunksForFile({
 
     const startChunk = Number(file.startChunk);
     const chunkCount = Number(file.chunkCount);
+    if (chunkCount === 0) return;
     if (!Number.isInteger(startChunk) || !Number.isInteger(chunkCount) || chunkCount <= 0) {
         throw new Error("Invalid manifest chunk range");
     }

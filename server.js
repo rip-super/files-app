@@ -8,6 +8,12 @@ const { once, EventEmitter } = require("events");
 const canceledUploads = new Set();
 const uploadLocks = new Map();
 const uploadSignals = new Map();
+const uploadReqs = new Map();
+const lastUploadAt = new Map();
+const activeDownloads = new Map();
+
+const UPLOAD_GRACE_MS = 5 * 60_000;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function signalFor(id) {
     let e = uploadSignals.get(id);
@@ -17,6 +23,14 @@ function signalFor(id) {
         uploadSignals.set(id, e);
     }
     return e;
+}
+
+// Synchronous so updates can't interleave; rename so readers never see a half-written file.
+function updateMeta(metaPath, fn) {
+    const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
+    fn(meta);
+    fs.writeFileSync(`${metaPath}.tmp`, JSON.stringify(meta), "utf-8");
+    fs.renameSync(`${metaPath}.tmp`, metaPath);
 }
 
 const app = express();
@@ -58,14 +72,12 @@ app.use("/:id", async (req, res, next) => {
     })(req, res, next);
 });
 
+app.use("/uploads/:id", (req, res, next) => {
+    if (!UUID_RE.test(req.params.id)) return res.status(400).json({ error: "Invalid id" });
+    next();
+});
+
 app.post("/uploads", (req, res) => {
-    const uuid = crypto.randomUUID();
-    const dir = `./uploads/${uuid}`;
-
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(`${dir}/data.enc`, "");
-    fs.writeFileSync(`${dir}/indexes.bin`, "");
-
     const totalBytes = Number(req.body?.totalBytes);
     if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
         console.log(`[UPLOAD CREATE] Invalid totalBytes from client:`, req.body?.totalBytes);
@@ -78,6 +90,13 @@ app.post("/uploads", (req, res) => {
         return res.status(413).json({ error: "Upload too large" });
     }
 
+    const uuid = crypto.randomUUID();
+    const dir = `./uploads/${uuid}`;
+
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(`${dir}/data.enc`, "");
+    fs.writeFileSync(`${dir}/indexes.bin`, "");
+
     const meta = {
         createdAt: Date.now(),
         expiryKey: "24h",
@@ -87,11 +106,11 @@ app.post("/uploads", (req, res) => {
         completed: false,
         maxDownloads: 1,
         totalDownloads: 0,
-        activeDownloads: 0,
         lastDownloadAt: null,
     };
 
     fs.writeFileSync(`${dir}/metadata.json`, JSON.stringify(meta), "utf-8");
+    lastUploadAt.set(uuid, Date.now());
 
     console.log(`[UPLOAD CREATE] New upload created: ${uuid}, expected ${totalBytes} bytes`);
     res.status(201).json({ id: uuid });
@@ -199,6 +218,13 @@ app.post("/uploads/:id/data", async (req, res) => {
 
     const { id } = req.params;
 
+    // The client sends one batch at a time, so a new request means the previous one is dead.
+    uploadReqs.get(id)?.destroy();
+    uploadReqs.set(id, req);
+    res.on("close", () => {
+        if (uploadReqs.get(id) === req) uploadReqs.delete(id);
+    });
+
     return withUploadLock(id, async () => {
         if (canceledUploads.has(id)) {
             console.log(`[UPLOAD DATA] ${id} rejected (canceled)`);
@@ -219,80 +245,20 @@ app.post("/uploads/:id/data", async (req, res) => {
         const dataPath = path.join(uploadDir, "data.enc");
         const indexPath = path.join(uploadDir, "indexes.bin");
 
-        const dataStream = fs.createWriteStream(dataPath, { flags: "a" });
-        const indexStream = fs.createWriteStream(indexPath, { flags: "a" });
+        lastUploadAt.set(id, Date.now());
 
-        let aborted = false;
-        let cleanedUp = false;
-
-        const onAborted = () => {
-            aborted = true;
-            console.log(`[UPLOAD DATA] ${id} aborted`);
-        };
-
-        const onReqError = (err) => {
-            aborted = true;
-            console.error(`[UPLOAD DATA] ${id} request error:`, err.message || err);
-        };
-
-        const onResClose = () => {
-            if (!res.writableEnded) aborted = true;
-        };
-
-        req.on("aborted", onAborted);
-        req.on("error", onReqError);
-        res.on("close", onResClose);
-
-        function detachListeners() {
-            req.off("aborted", onAborted);
-            req.off("error", onReqError);
-            res.off("close", onResClose);
-        }
-
-        function cleanup(err) {
-            if (cleanedUp) return;
-            cleanedUp = true;
-
-            detachListeners();
-            dataStream.destroy();
-            indexStream.destroy();
-
-            if (err) {
-                console.error(`[UPLOAD DATA] ${id} error:`, err.message || err);
-            }
-        }
-
-        let offset = 0;
-        try {
-            if (fs.existsSync(dataPath)) offset = fs.statSync(dataPath).size;
-        } catch { }
-
-        async function writeTo(stream, buf) {
-            if (aborted || req.destroyed || stream.destroyed) {
-                throw new Error("request aborted");
-            }
-
-            if (!stream.write(buf)) {
-                await once(stream, "drain");
-
-                if (aborted || req.destroyed || stream.destroyed) {
-                    throw new Error("request aborted");
-                }
-            }
-        }
-
+        let data, index;
         const r = makeBufReader();
-        let frames = 0;
 
         try {
-            for await (const chunk of req) {
-                if (aborted) throw new Error("request aborted");
+            data = await fs.promises.open(dataPath, "a");
+            index = await fs.promises.open(indexPath, "a");
+            let offset = (await data.stat()).size;
 
+            for await (const chunk of req) {
                 r.push(chunk);
 
                 while (r.size() >= 8) {
-                    if (aborted) throw new Error("request aborted");
-
                     const hdr = r.peek(8);
                     const chunkIndex = hdr.readUInt32BE(0);
                     const payloadLen = hdr.readUInt32BE(4);
@@ -303,18 +269,17 @@ app.post("/uploads/:id/data", async (req, res) => {
                     r.read(8);
                     const payload = r.read(payloadLen);
 
-                    await writeTo(dataStream, payload);
+                    await data.appendFile(payload);
 
                     const rec = Buffer.alloc(16);
                     rec.writeUInt32BE(chunkIndex, 0);
                     rec.writeBigUInt64BE(BigInt(offset), 4);
                     rec.writeUInt32BE(payloadLen, 12);
-                    await writeTo(indexStream, rec);
+                    await index.appendFile(rec);
 
                     signalFor(id).emit("index");
 
                     offset += payloadLen;
-                    frames++;
                 }
 
                 if (r.size() > 16 * 1024 * 1024) {
@@ -322,27 +287,20 @@ app.post("/uploads/:id/data", async (req, res) => {
                 }
             }
 
-            if (aborted) throw new Error("request aborted");
             if (r.size() !== 0) throw new Error("Upload ended with incomplete frame");
 
-            dataStream.end();
-            indexStream.end();
-            await Promise.all([
-                once(dataStream, "finish"),
-                once(indexStream, "finish")
-            ]);
-
-            detachListeners();
-
-            if (!res.headersSent) {
-                res.status(204).end();
-            }
+            res.status(204).end();
         } catch (err) {
-            cleanup(err);
+            console.error(`[UPLOAD DATA] ${id} error:`, err.message || err);
 
-            if (!res.headersSent && !req.destroyed && !aborted) {
+            // Don't check req.destroyed here: Node sets it on healthy requests once the body is read.
+            if (!res.headersSent && !res.destroyed) {
                 res.status(500).json({ error: String(err.message || err) });
             }
+        } finally {
+            await data?.close().catch(() => { });
+            await index?.close().catch(() => { });
+            lastUploadAt.set(id, Date.now());
         }
     });
 });
@@ -361,10 +319,7 @@ app.post("/uploads/:id/cancel", async (req, res) => {
 
     const metaPath = path.join(dir, "metadata.json");
     try {
-        const meta = JSON.parse(await fs.promises.readFile(metaPath, "utf-8"));
-        meta.canceled = true;
-        meta.completed = false;
-        await fs.promises.writeFile(metaPath, JSON.stringify(meta), "utf-8");
+        updateMeta(metaPath, (meta) => { meta.canceled = true; });
     } catch { }
 
     setTimeout(async () => {
@@ -468,7 +423,11 @@ app.patch("/uploads/:id/update", express.json(), async (req, res) => {
     }
 
     try {
-        await fs.promises.writeFile(metaPath, JSON.stringify(meta), "utf-8");
+        updateMeta(metaPath, (m) => {
+            m.expiresAt = meta.expiresAt;
+            m.expiryKey = meta.expiryKey;
+            m.maxDownloads = meta.maxDownloads;
+        });
     } catch (e) {
         console.error(`[UPLOAD UPDATE] ${id} failed:`, e.message || e);
         return res.status(500).json({ error: "Failed to update metadata" });
@@ -479,7 +438,7 @@ app.patch("/uploads/:id/update", express.json(), async (req, res) => {
         expiresAt: meta.expiresAt ?? null,
         maxDownloads: meta.maxDownloads ?? null,
         totalDownloads: Number(meta.totalDownloads || 0),
-        activeDownloads: Number(meta.activeDownloads || 0),
+        activeDownloads: activeDownloads.get(id) || 0,
         canceled: !!meta.canceled,
         updatedAt: meta.updatedAt,
     });
@@ -504,7 +463,7 @@ app.delete("/uploads/:id/delete", async (req, res) => {
         console.error(`[UPLOAD DELETE] Failed to delete ${id}:`, err);
     }
 
-    res.send(204).end();
+    res.status(204).end();
 });
 
 app.get("/downloads/:id/meta", async (req, res) => {
@@ -641,15 +600,6 @@ app.get("/downloads/:id/data", async (req, res) => {
 
     if (!valid) return res.status(404).json({ error: "Not found" });
 
-    let activeIncremented = false;
-    try {
-        meta.activeDownloads = Number(meta.activeDownloads || 0) + 1;
-        await fs.promises.writeFile(metaPath, JSON.stringify(meta), "utf-8");
-        activeIncremented = true;
-    } catch (e) {
-        console.error(`[DOWNLOAD DATA] ${id} failed to bump activeDownloads:`, e.message || e);
-    }
-
     req.setTimeout(0);
     res.setTimeout(0);
 
@@ -659,12 +609,16 @@ app.get("/downloads/:id/data", async (req, res) => {
     res.setHeader("X-Chunk-End", String(end));
     res.flushHeaders?.();
 
-    const header = Buffer.alloc(8);
     const fd = await fs.promises.open(dataPath, "r");
 
+    activeDownloads.set(id, (activeDownloads.get(id) || 0) + 1);
+
     let aborted = false;
-    req.on("aborted", () => { aborted = true; });
-    res.on("close", () => { aborted = true; });
+    const closed = new AbortController();
+    res.on("close", () => {
+        aborted = true;
+        closed.abort();
+    });
 
     const map = new Map();
     let indexReadOffset = 0;
@@ -730,10 +684,7 @@ app.get("/downloads/:id/data", async (req, res) => {
                 throw new Error("Upload no longer available");
             }
 
-            await Promise.race([
-                new Promise((resolve) => sig.once("index", resolve)),
-                new Promise((resolve) => setTimeout(resolve, 250)),
-            ]);
+            await once(sig, "index", { signal: AbortSignal.timeout(250) }).catch(() => { });
         }
 
         throw new Error("Client disconnected");
@@ -752,22 +703,14 @@ app.get("/downloads/:id/data", async (req, res) => {
 
             const { off, len } = map.get(ci);
 
+            const header = Buffer.alloc(8);
             header.writeUInt32BE(ci, 0);
             header.writeUInt32BE(len, 4);
-            if (!res.write(header)) await once(res, "drain");
+            res.write(header);
 
-            await new Promise((resolve, reject) => {
-                const rs = fs.createReadStream(null, {
-                    fd: fd.fd,
-                    autoClose: false,
-                    start: off,
-                    end: off + len - 1,
-                    highWaterMark: 256 * 1024,
-                });
-                rs.on("error", reject);
-                rs.on("end", resolve);
-                rs.pipe(res, { end: false });
-            });
+            const { bytesRead, buffer } = await fd.read(Buffer.allocUnsafe(len), 0, len, off);
+            if (bytesRead !== len) throw new Error(`Short read for chunk ${ci}`);
+            if (!res.write(buffer)) await once(res, "drain", { signal: closed.signal });
         }
 
         if (!aborted) res.end();
@@ -778,15 +721,9 @@ app.get("/downloads/:id/data", async (req, res) => {
     } finally {
         try { await fd.close(); } catch { }
 
-        try {
-            if (activeIncremented) {
-                const m2 = JSON.parse(await fs.promises.readFile(metaPath, "utf-8"));
-                m2.activeDownloads = Math.max(0, Number(m2.activeDownloads || 0) - 1);
-                await fs.promises.writeFile(metaPath, JSON.stringify(m2), "utf-8");
-            }
-        } catch (e) {
-            console.error(`[DOWNLOAD DATA] ${id} failed to decrement activeDownloads:`, e.message || e);
-        }
+        const left = activeDownloads.get(id) - 1;
+        if (left > 0) activeDownloads.set(id, left);
+        else activeDownloads.delete(id);
     }
 });
 
@@ -816,10 +753,10 @@ app.post("/downloads/:id/finish", async (req, res) => {
 
         if (!valid) return res.status(404).json({ error: "Not found" });
 
-        meta.totalDownloads = Number(meta.totalDownloads || 0) + 1;
-        meta.lastDownloadAt = Date.now();
-
-        await fs.promises.writeFile(metaPath, JSON.stringify(meta), "utf-8");
+        updateMeta(metaPath, (m) => {
+            m.totalDownloads = Number(m.totalDownloads || 0) + 1;
+            m.lastDownloadAt = Date.now();
+        });
 
         console.log(`[DOWNLOAD FINISH] Download completed for ${id}`);
         return res.status(204).end();
@@ -859,17 +796,22 @@ setInterval(async () => {
                     expiresAt: meta.expiresAt,
                     maxDownloads: meta.maxDownloads,
                     totalDownloads: meta.totalDownloads,
-                    activeDownloads: meta.activeDownloads,
                     downloadLeaseUntil: meta.downloadLeaseUntil,
                 });
             } catch { }
         }
 
         const now = Date.now();
+        for (const [id, t] of lastUploadAt) {
+            if (now - t > UPLOAD_GRACE_MS) lastUploadAt.delete(id);
+        }
+
         for (const u of uploads) {
+            if (lastUploadAt.has(u.id)) continue;
+
             const max = Number(u.maxDownloads);
             const total = Number(u.totalDownloads || 0);
-            const active = Number(u.activeDownloads || 0);
+            const active = activeDownloads.get(u.id) || 0;
 
             const leaseUntil = Number(u.downloadLeaseUntil || 0);
             const leased = leaseUntil > now;
@@ -880,6 +822,7 @@ setInterval(async () => {
             if ((expired || hitMax) && active <= 0 && !leased) {
                 console.log(`[CLEANUP] Deleting upload ${u.id} (${expired ? "expired" : "max downloads"})`);
                 await fs.promises.rm(u.path, { recursive: true, force: true });
+                uploadSignals.delete(u.id);
             }
         }
 
@@ -894,6 +837,7 @@ setInterval(async () => {
             const remainingUploads = [];
 
             for (const dir of remainingDirs) {
+                if (lastUploadAt.has(dir)) continue;
                 const metaPath = path.join(uploadsPath, dir, "metadata.json");
                 try {
                     const metaRaw = await fs.promises.readFile(metaPath, "utf-8");

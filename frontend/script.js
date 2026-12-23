@@ -80,7 +80,8 @@ let _customSelectGlobalsWired = false;
 
 let currentUploadId = null;
 let uploadAbortController = null;
-let uploadCanceled = false;
+
+const STALL_MS = 60_000;
 
 function raf2(fn) {
     requestAnimationFrame(() => requestAnimationFrame(fn));
@@ -272,8 +273,6 @@ async function cancelUpload() {
     if (uploadTimer) clearInterval(uploadTimer);
     uploadTimer = null;
 
-    uploadCanceled = true;
-
     if (uploadAbortController) {
         uploadAbortController.abort();
         uploadAbortController = null;
@@ -288,8 +287,6 @@ async function cancelUpload() {
     uploadInFlight = false;
     currentUploadId = null;
 
-    uploadCanceled = true;
-    uploadAbortController?.abort();
     warnOnUnload = false;
 
     fileInput.value = "";
@@ -321,6 +318,7 @@ function showStreamingShell() {
     uploadingMeta.style.display = "";
 
     deleteFilesButton.disabled = true;
+    resetButton.disabled = true;
 
     collapse(preview);
     buildPreviewGrid();
@@ -449,6 +447,10 @@ function infoModal({ title, message, okText }) {
 
 function handleFiles(files) {
     if (!files || files.length === 0) return;
+    if (uploadInFlight) {
+        showToast("Wait for the current upload to finish");
+        return;
+    }
 
     const total = files.reduce((sum, f) => sum + (f?.size || 0), 0);
     if (total > MAX_TOTAL_BYTES) {
@@ -547,24 +549,61 @@ async function startUpload() {
     if (uploadInFlight) return;
     uploadInFlight = true;
 
-    let id;
+    const controller = new AbortController();
+    uploadAbortController = controller;
+
     try {
-        const res = await fetch(`${API_URL}/uploads`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ totalBytes: totalBytes() }),
-        });
-        if (!res.ok) throw new Error(await res.text());
-        id = (await res.json()).id;
+        await runUpload(controller.signal);
+        finishUpload();
     } catch (err) {
+        if (controller.signal.aborted) return;
         console.error(err);
-        uploadInFlight = false;
-        return;
+        failUpload();
+    } finally {
+        // After a cancel, a newer upload may already own this state.
+        if (uploadAbortController === controller) {
+            uploadAbortController = null;
+            warnOnUnload = false;
+            uploadInFlight = false;
+        }
     }
+}
+
+function failUpload() {
+    if (currentUploadId) {
+        fetch(`${API_URL}/uploads/${currentUploadId}/cancel`, { method: "POST" }).catch(() => { });
+    }
+    currentUploadId = null;
+    shareLink.value = "";
+    progressWrap.style.display = "none";
+    uploadingMeta.style.display = "none";
+
+    statusLine.innerHTML = `
+    <div class="status-left">
+      <div class="status-text">
+        <div class="status-title">Upload failed</div>
+        <div class="status-sub">The link won't work. Check your connection and try again.</div>
+      </div>
+    </div>
+  `;
+    resetButton.disabled = false;
+}
+
+async function runUpload(signal) {
+    const files = selectedFiles;
+    currentUploadId = null;
+
+    const res = await fetch(`${API_URL}/uploads`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ totalBytes: totalBytes() }),
+        signal,
+    });
+    if (!res.ok) throw new Error(await res.text());
+    const { id } = await res.json();
+    signal.throwIfAborted();
 
     currentUploadId = id;
-    uploadCanceled = false;
-    uploadAbortController = new AbortController();
 
     const key = sodium.crypto_aead_chacha20poly1305_ietf_keygen();
     const keyb64 = sodium.to_base64(key, sodium.base64_variants.URLSAFE_NO_PADDING);
@@ -574,13 +613,16 @@ async function startUpload() {
         method: "POST",
         headers: { "Content-Type": "application/octet-stream" },
         body: buildManifest(key),
-        signal: uploadAbortController.signal,
+        signal,
     });
-    if (!r.ok) {
-        console.error("manifest failed", r.status, await r.text().catch(() => ""));
-        uploadInFlight = false;
-        return;
-    }
+    if (!r.ok) throw new Error(`manifest failed: ${r.status} ${await r.text().catch(() => "")}`);
+
+    // The dropdowns keep their values between uploads; the server starts every upload at its defaults.
+    await updateUploadMeta({
+        expiryTime: document.getElementById("expiryTime").value,
+        maxDownloads: Number(document.getElementById("expiryDownloads").value),
+    });
+    signal.throwIfAborted();
 
     const chunkSize = 1024 * 1024;
     const TARGET_BATCH_BYTES = 8 * 1024 * 1024;
@@ -671,18 +713,31 @@ async function startUpload() {
             const xhr = new XMLHttpRequest();
             xhr.open("POST", url, true);
 
+            let stallTimer;
+            const resetStallTimer = () => {
+                clearTimeout(stallTimer);
+                stallTimer = setTimeout(() => {
+                    reject(new Error("upload stalled"));
+                    xhr.abort();
+                }, STALL_MS);
+            };
+            xhr.onloadend = () => clearTimeout(stallTimer);
+
             if (headers) {
                 for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
             }
 
             xhr.upload.onprogress = (e) => {
+                resetStallTimer();
                 const totalBytes = e.lengthComputable ? e.total : blob.size;
                 onProgress?.(e.loaded, totalBytes);
             };
 
             xhr.onload = () => {
                 if (xhr.status >= 200 && xhr.status < 300) return resolve();
-                reject(new Error(`upload failed: ${xhr.status} ${xhr.responseText || ""}`));
+                const err = new Error(`upload failed: ${xhr.status} ${xhr.responseText || ""}`);
+                err.status = xhr.status;
+                reject(err);
             };
 
             xhr.onerror = () => reject(new Error("network error"));
@@ -696,6 +751,7 @@ async function startUpload() {
                 signal.addEventListener("abort", () => xhr.abort(), { once: true });
             }
 
+            resetStallTimer();
             xhr.send(blob);
         });
     }
@@ -723,6 +779,7 @@ async function startUpload() {
                 lastErr = err;
 
                 if (err?.name === "AbortError") throw err;
+                if (err.status >= 400 && err.status < 500 && ![408, 429].includes(err.status)) throw err;
                 if (attempt === tries - 1) break;
 
                 const exp = Math.min(maxDelayMs, baseDelayMs * (2 ** attempt));
@@ -751,10 +808,17 @@ async function startUpload() {
         let plainBytesInBatch = 0;
         let encodedBytesInBatch = 0;
 
-        while (fileIndex < selectedFiles.length) {
-            if (uploadCanceled) throw new Error("upload canceled");
+        while (fileIndex < files.length) {
+            signal.throwIfAborted();
 
-            const file = selectedFiles[fileIndex];
+            const file = files[fileIndex];
+
+            // The manifest gives empty files zero chunks; sending one would shift every later file.
+            if (file.size === 0) {
+                fileIndex++;
+                continue;
+            }
+
             const end = Math.min(fileOffset + chunkSize, file.size);
             const slice = file.slice(fileOffset, end);
             const plainDelta = end - fileOffset;
@@ -788,7 +852,7 @@ async function startUpload() {
         await postWithRetry(`${API_URL}/uploads/${id}/data`, {
             headers: { "Content-Type": "application/octet-stream" },
             makeBlob: () => buffersToBlob(buffers),
-            signal: uploadAbortController.signal,
+            signal,
             tries: 5,
             onRetry: ({ attempt, delay }) => {
                 console.warn(`Retry ${attempt} in ${delay}ms`);
@@ -839,10 +903,10 @@ async function startUpload() {
     try {
         const inFlight = new Set();
 
-        while (fileIndex < selectedFiles.length || inFlight.size > 0) {
-            if (uploadCanceled) throw new Error("upload canceled");
+        while (fileIndex < files.length || inFlight.size > 0) {
+            signal.throwIfAborted();
 
-            while (fileIndex < selectedFiles.length && inFlight.size < MAX_IN_FLIGHT) {
+            while (fileIndex < files.length && inFlight.size < MAX_IN_FLIGHT) {
                 const { buffers, plainBytesInBatch } = await buildBatch(MAX_BATCH_BYTES);
                 if (buffers.length === 0) break;
 
@@ -855,14 +919,8 @@ async function startUpload() {
             }
         }
 
-        if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
-        setProgress(100, total, total);
-        finishUpload();
-    } catch (err) {
-        console.error(err);
     } finally {
-        warnOnUnload = false;
-        uploadInFlight = false;
+        clearInterval(tickTimer);
     }
 }
 
@@ -899,6 +957,7 @@ function finishUpload() {
     uploadingMeta.style.display = "none";
 
     deleteFilesButton.disabled = false;
+    resetButton.disabled = false;
 }
 
 function resetAll() {
